@@ -2,7 +2,7 @@
   "name": "gladys-v-zug",
   "version": "1.0.0",
   "private": true,
-  "description": "Official starter template to build an external integration for Gladys Assistant with the JavaScript SDK.",
+  "description": "V-ZUG home appliances for Gladys Assistant: state, current program, remaining time (local API).",
   "type": "module",
   "main": "index.js",
   "scripts": {

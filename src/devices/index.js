@@ -1,58 +1,168 @@
 // -----------------------------------------------------------------------------
-// Device registry.
+// Appliance registry: the appliances the user listed in the configuration,
+// identified (MAC address) at discovery, then read on every poll.
 //
-// Add or remove device types here. Each device lives in its own file and
-// exposes the same shape:
-//   - key                        : short identifier (used in logs)
-//   - deviceExternalId(gladys)   : the device external_id (for dispatch)
-//   - buildDevice(gladys, config): the discovery payload sent to Gladys. Every
-//     feature carries `name`, `min`, `max`, `read_only` and `has_feedback`,
-//     even a text or image one (min: 0, max: 0): see switchDevice.js
-//   - onPoll(gladys, config)      (optional): periodic read, for a device
-//     published with a `poll_frequency` (see createPoller below)
-//   - onSetValue(gladys, {...})   (optional): run a user command
-//   - onGetImage(gladys, {...})   (optional): fresh camera capture, resolved
-//     as an `image/jpg;base64,...` string (cameras only)
-//   - startPush(gladys, config)   (optional): subscribe to a real-time stream
-//   - transport(gladys, config)   (optional): effective transport of the
-//     device, shown as a badge in Gladys. Either a plain string ('local' |
-//     'cloud' | 'unreachable') or an object `{ transport, degraded, message }`
-//     to also flag the "works, but not nominal" state (orange dot + tooltip)
-//   - identify(gladys, {...})     (optional): make the physical device signal
-//     itself (blink...), used by the `identify` manifest action
-//   - actions                     (optional): manifest action handlers, keyed
-//     by the action `key` declared in gladys-assistant-integration.json
-//   - sceneTriggers               (optional): keys of the manifest
-//     `scene_triggers` the device fires with `gladys.publishSceneEvent`
+// The device external_id comes from the MAC address; the host (IP) is only how
+// we reach it and may change, so the registry is rebuilt on every discovery.
 // -----------------------------------------------------------------------------
 
-import { DEVICE_POLL_FREQUENCIES } from '@gladysassistant/integration-sdk';
-import { weatherStation } from './weatherStation.js';
-import { switchDevice } from './switchDevice.js';
-import { light } from './light.js';
-import { plug } from './plug.js';
-import { motionSensor } from './motionSensor.js';
-import { camera } from './camera.js';
+import {
+  DEVICE_POLL_FREQUENCIES,
+  DEVICE_TRANSPORTS,
+  createLogger,
+} from '@gladysassistant/integration-sdk';
+import { getIdentity, getStatus } from '../vzug.js';
+import { APPLIANCE_TYPE, buildDevice, buildStates } from './appliance.js';
 
-export const DEVICE_BLUEPRINTS = [weatherStation, switchDevice, light, plug, motionSensor, camera];
+const logger = createLogger({ name: 'appliances' });
 
-// Every scene trigger key the devices fire: each one must be declared in the
-// manifest `scene_triggers` field, or the core answers 404 (see the tests).
-export const SCENE_TRIGGER_KEYS = DEVICE_BLUEPRINTS.flatMap((bp) => bp.sceneTriggers ?? []);
+// Scene trigger keys, as declared in the manifest `scene_triggers`. Keys are
+// forever: scenes store them.
+export const PROGRAM_STARTED_TRIGGER = 'program_started';
+export const PROGRAM_FINISHED_TRIGGER = 'program_finished';
+export const APPLIANCE_UNREACHABLE_TRIGGER = 'appliance_unreachable';
+export const SCENE_TRIGGER_KEYS = [
+  PROGRAM_STARTED_TRIGGER,
+  PROGRAM_FINISHED_TRIGGER,
+  APPLIANCE_UNREACHABLE_TRIGGER,
+];
+
+const HEARTBEAT_MS = 30 * 60 * 1000;
 
 /**
- * Build the discovery payload for Gladys (all devices).
+ * Known appliances, keyed by device external_id.
+ * `last` is the last status read (null until the first one), `reachable` the
+ * outcome of the last read (null until the first one).
+ * @type {Map<string, { host: string, platformId: string, name: string, externalId: string, last: object|null, reachable: boolean|null }>}
  */
-export function buildDiscoveredDevices(gladys, config) {
-  return DEVICE_BLUEPRINTS.map((bp) => bp.buildDevice(gladys, config));
+const appliances = new Map();
+
+/** Forget every appliance (tests). */
+export function resetAppliances() {
+  appliances.clear();
+}
+
+/** The appliances known right now. */
+export function listAppliances() {
+  return [...appliances.values()];
+}
+
+/** The appliance behind a Gladys device (or an external_id), if any. */
+export function findAppliance(deviceOrId) {
+  const externalId = typeof deviceOrId === 'string' ? deviceOrId : deviceOrId?.external_id;
+  return appliances.get(externalId);
 }
 
 /**
- * Find the blueprint that owns a given device, from its external_id
- * (used to route onPoll / onSetValue / onGetImage to the right device).
+ * Identify every configured appliance and build the discovery payload.
+ * An unreachable appliance is skipped (and logged): without its MAC address it
+ * cannot get a stable external_id. Resolves the devices found.
  */
-export function findBlueprintByDevice(gladys, device) {
-  return DEVICE_BLUEPRINTS.find((bp) => bp.deviceExternalId(gladys) === device.external_id);
+export async function discoverAppliances(gladys, config) {
+  const results = await Promise.allSettled(
+    config.hostList.map(async (host) => {
+      const { platformId } = await getIdentity(host);
+      const status = await getStatus(host).catch(() => null);
+      return { host, platformId, name: status?.name || `V-ZUG ${host}`, status };
+    }),
+  );
+  const devices = [];
+  const seen = new Set();
+  results.forEach((result, index) => {
+    if (result.status === 'rejected') {
+      logger.warn(`Appliance ${config.hostList[index]} skipped: ${result.reason.message}`);
+      return;
+    }
+    const { host, platformId, name, status } = result.value;
+    const device = buildDevice(gladys, { platformId, name });
+    seen.add(device.external_id);
+    const previous = appliances.get(device.external_id);
+    appliances.set(device.external_id, {
+      host,
+      platformId,
+      name,
+      externalId: device.external_id,
+      last: status ?? previous?.last ?? null,
+      // Left unset on a first discovery: the first poll publishes the transport.
+      reachable: previous?.reachable ?? null,
+    });
+    devices.push(device);
+  });
+  // An appliance removed from the config stops being polled.
+  for (const externalId of [...appliances.keys()]) {
+    if (!seen.has(externalId)) {
+      appliances.delete(externalId);
+    }
+  }
+  return devices;
+}
+
+/**
+ * Read an appliance now, publish its states and fire the scene triggers for
+ * what changed since the previous read.
+ * Resolves the status read, or `null` when the appliance did not answer.
+ */
+export async function pollAppliance(gladys, appliance) {
+  let status;
+  try {
+    status = await getStatus(appliance.host);
+  } catch (err) {
+    logger.warn(`Appliance ${appliance.name} unreachable: ${err.message}`);
+    const wasReachable = appliance.reachable;
+    appliance.reachable = false;
+    if (wasReachable !== false) {
+      await gladys.publishTransports([
+        { external_id: appliance.externalId, transport: DEVICE_TRANSPORTS.UNREACHABLE },
+      ]);
+    }
+    // One event per outage: a first read that fails (null) is not a change.
+    if (wasReachable === true) {
+      await fireTrigger(gladys, APPLIANCE_UNREACHABLE_TRIGGER, appliance, appliance.last);
+    }
+    return null;
+  }
+
+  const previous = appliance.last;
+  const wasReachable = appliance.reachable;
+  appliance.last = status;
+  appliance.reachable = true;
+  // The device name follows the one set on the appliance, display only.
+  if (status.name) {
+    appliance.name = status.name;
+  }
+
+  await gladys.publishChangedStates(buildStates(gladys, appliance.platformId, status), {
+    heartbeat: HEARTBEAT_MS,
+  });
+  if (wasReachable !== true) {
+    await gladys.publishTransports([
+      { external_id: appliance.externalId, transport: DEVICE_TRANSPORTS.LOCAL },
+    ]);
+  }
+
+  // Events on the TRANSITION only, and never on the very first read: starting
+  // the integration while a program runs is not a new start.
+  if (previous) {
+    if (!previous.active && status.active) {
+      await fireTrigger(gladys, PROGRAM_STARTED_TRIGGER, appliance, status);
+    } else if (previous.active && !status.active) {
+      await fireTrigger(gladys, PROGRAM_FINISHED_TRIGGER, appliance, previous);
+    }
+  }
+  return status;
+}
+
+// `data` keys must be declared in the trigger's `fields` or `variables`.
+async function fireTrigger(gladys, key, appliance, status) {
+  try {
+    await gladys.publishSceneEvent(key, {
+      device: appliance.externalId,
+      device_name: appliance.name,
+      program: status?.program ?? '',
+    });
+  } catch (err) {
+    logger.error(`Scene event ${key} failed`, err);
+  }
 }
 
 // Gladys' poll ticks drift by a few milliseconds: a read due within the next
@@ -60,94 +170,29 @@ export function findBlueprintByDevice(gladys, device) {
 const POLL_TOLERANCE_MS = DEVICE_POLL_FREQUENCIES.EVERY_MINUTES / 2;
 
 /**
- * Create the `onPoll` dispatcher: route the poll to the owner blueprint, at
- * the refresh interval the user chose (`poll_frequency` config, in seconds).
- *
- * Gladys polls a device at a fixed pace, read once when the device is
- * created and at most once a minute (DEVICE_POLL_FREQUENCIES). The polled
- * devices declare that minute, and the slower interval of the config is
- * applied here by skipping the polls in between: the user can change it at
- * any time, without re-creating the devices.
- *
- * Resolves `true` when the device was read, `false` when the poll was
- * skipped. A read that throws is retried at the next poll.
+ * Create the `onPoll` dispatcher: read the appliance at the interval the user
+ * chose (`poll_frequency`, seconds), skipping the polls in between.
+ * Resolves `true` when the appliance was read, `false` when skipped.
  */
 export function createPoller() {
   const lastReads = new Map();
   return async function pollDevice(gladys, device, config) {
-    const blueprint = findBlueprintByDevice(gladys, device);
-    if (!blueprint || typeof blueprint.onPoll !== 'function') {
+    const appliance = findAppliance(device);
+    if (!appliance) {
       return false;
     }
     const now = Date.now();
-    const lastRead = lastReads.get(device.external_id);
+    const lastRead = lastReads.get(appliance.externalId);
     if (
       lastRead !== undefined &&
       now - lastRead < config.poll_frequency * 1000 - POLL_TOLERANCE_MS
     ) {
       return false;
     }
-    await blueprint.onPoll(gladys, config);
-    lastReads.set(device.external_id, now);
+    lastReads.set(appliance.externalId, now);
+    await pollAppliance(gladys, appliance);
     return true;
   };
 }
 
-/**
- * Build the `publishTransports` payload: one entry per blueprint that reports
- * its effective transport (dual-channel devices). Devices with a single,
- * obvious channel simply do not implement `transport()`.
- *
- * A blueprint returns either a plain transport string, or an object
- * `{ transport, degraded, message }` when it needs to flag a degraded state
- * (SDK v0.7+): "it works, but not in the nominal mode" — e.g. local preferred
- * but refused, falling back to cloud. Entries WITHOUT `degraded` clear a
- * previously published degraded state, so nominal blueprints have nothing
- * special to do.
- */
-export function buildTransportEntries(gladys, config) {
-  return DEVICE_BLUEPRINTS.filter((bp) => typeof bp.transport === 'function').map((bp) => {
-    const reported = bp.transport(gladys, config);
-    const entry = typeof reported === 'string' ? { transport: reported } : reported;
-    return { external_id: bp.deviceExternalId(gladys), ...entry };
-  });
-}
-
-/**
- * Make a device signal itself (blink...) so the user can spot it among
- * identical hardware. Resolves `false` when the device has no way to.
- *
- * Written once, reached from three surfaces: the `identify` manifest action
- * (Configuration screen), the `identify_device` scene action (src/scenes.js)
- * and the button of the `demo_status` dashboard widget (src/widgets.js).
- */
-export async function signalDevice(gladys, externalId, config) {
-  const blueprint = findBlueprintByDevice(gladys, { external_id: externalId });
-  if (!blueprint || typeof blueprint.identify !== 'function') {
-    return false;
-  }
-  await blueprint.identify(gladys, { config });
-  return true;
-}
-
-/**
- * Handler of the `identify` manifest action: make the chosen device signal
- * itself, and say so under the button.
- *
- * `externalId` comes from the action's dynamic select (`"source": "devices"`
- * in the manifest): the Configuration screen populates the options with the
- * integration's OWN created devices (label = device name, value =
- * external_id), so the user never copies an identifier by hand.
- */
-export async function identifyDevice(gladys, externalId, config) {
-  if (!(await signalDevice(gladys, externalId, config))) {
-    return {
-      en: 'This device has no way to signal itself.',
-      fr: 'Cet appareil ne peut pas se signaler.',
-    };
-  }
-  return {
-    en: 'Look around: the device is signalling itself.',
-    fr: "Regardez autour de vous : l'appareil se signale.",
-  };
-}
+export { APPLIANCE_TYPE };
