@@ -1,0 +1,18 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 800 534" width="800" height="534">
+  <rect width="800" height="534" fill="#1d2b36"/>
+  <rect x="0" y="420" width="800" height="114" fill="#c8102e"/>
+  <!-- appliance: front-loading machine -->
+  <rect x="250" y="40" width="300" height="340" rx="22" fill="#eef1f4"/>
+  <rect x="274" y="64" width="252" height="40" rx="8" fill="#c8102e"/>
+  <circle cx="300" cy="84" r="9" fill="#fff"/>
+  <rect x="470" y="76" width="36" height="16" rx="4" fill="#fff"/>
+  <circle cx="400" cy="250" r="100" fill="#8a97a3"/>
+  <circle cx="400" cy="250" r="82" fill="#2f4658"/>
+  <path d="M340 250 q30 -34 60 0 t60 0" fill="none" stroke="#7fd0ff" stroke-width="8" stroke-linecap="round"/>
+  <!-- local network waves -->
+  <g fill="none" stroke="#7fd0ff" stroke-width="8" stroke-linecap="round">
+    <path d="M610 150 q40 40 0 80"/>
+    <path d="M640 120 q64 70 0 140"/>
+  </g>
+  <text x="400" y="494" font-family="DejaVu Sans, Arial, sans-serif" font-size="64" font-weight="700" fill="#fff" text-anchor="middle">V-ZUG</text>
+</svg>

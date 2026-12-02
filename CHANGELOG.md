@@ -13,5 +13,12 @@ the notes of the version's GitHub Release.
 ### Added
 
 - First version of the V-ZUG integration, created from the Gladys JavaScript template.
+- V-ZUG appliances read over their local API (no account, no cloud): running, state, current program and remaining time, identified by MAC address.
+- Scene triggers _Program started_, _Program finished_ and _Appliance unreachable_, the _Refresh an appliance_ scene action, the _V-ZUG appliances_ dashboard widget and a _Test the connection_ button.
+- Descriptions and texts in English, French, German and Spanish; cover image.
+
+### Removed
+
+- The demo devices, weather driver and demo scene entries of the template.
 
 [Unreleased]: https://github.com/gboulvin/gladys-v-zug/commits/main
